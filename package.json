@@ -1,0 +1,17 @@
+{
+  "name": "opencode-agy",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Delegate complete tasks from OpenCode V2 to the official Antigravity agent over ACP.",
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": "./src/index.ts",
+    "./tui": "./src/tui.ts"
+  },
+  "files": ["src", "README.md", "LICENSE"],
+  "scripts": {
+    "test": "bun test test"
+  },
+  "keywords": ["opencode", "opencode-plugin", "agent-client-protocol", "antigravity"]
+}
