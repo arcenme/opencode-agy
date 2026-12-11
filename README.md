@@ -1,8 +1,8 @@
 # opencode-agy
 
 Use Google Antigravity (`agy`) for a task without leaving the OpenCode terminal
-UI. Confirm the launch, then answer questions or review permission requests in
-the same session.
+UI. Let OpenCode handle launch permission, then answer questions or review
+Antigravity's action requests in the same session.
 
 ## What Google's terms allow
 
@@ -23,17 +23,27 @@ tested on Linux with OpenCode 2.5.1 and Antigravity CLI 1.5.27.
 1. **Sign in to Antigravity.** Install the [official CLI](https://antigravity.google/docs/install)
    and run `agy` on the machine and as the user running the OpenCode server.
    If the server runs in a container, sign in there.
-2. **Register the plugin.** Add the absolute path to this checkout to
-   `plugins` in `~/.config/opencode/opencode.jsonc`. Keep any existing entries.
+2. **Register the plugin and require launch confirmation.** Add the checkout
+   path to `plugins` and the `agy` rule to `permissions` in
+   `~/.config/opencode/opencode.jsonc`. Keep existing entries. If the plugin is
+   already loaded, add only the permission rule.
 
    ```jsonc
    {
      "$schema": "https://opencode.ai/config.json",
-     "plugins": ["/absolute/path/to/opencode-agy"]
+      "plugins": ["/absolute/path/to/opencode-agy"],
+      "permissions": [
+        { "action": "agy", "resource": "*", "effect": "ask" }
+      ]
    }
    ```
 
 3. **Load the plugin.** Run `/reload` in OpenCode.
+
+The rule covers both plan and edit modes. The plugin has no separate launch
+form: if the effective rule is `ask`, OpenCode prompts before launch. An
+effective `allow` skips that prompt; `deny` blocks the launch. See
+[OpenCode permissions](https://opencode.ai/docs/permissions) for rule precedence.
 
 ## Use AGY in OpenCode
 
@@ -45,8 +55,8 @@ chat message as part of a broader task.
 
 1. **Enter `/agy` followed by your task** in the OpenCode prompt. The shortcut
    starts a normal OpenCode turn and asks the agent to call the `agy` tool.
-2. **Review the task.** Check the brief, mode, and model (if specified) in the
-   launch form. Select **Launch once** to start or **Cancel** to stop.
+2. **Respond to the OpenCode permission prompt.** With the `ask` rule above,
+   approve or reject the `agy` launch. There is no second launch confirmation.
 3. **Respond in the same session.** Answer any AGY questions in OpenCode. If AGY
    asks for permission to take an action, review it before choosing
    **Allow once** or **Deny**.
@@ -83,7 +93,7 @@ Use OpenCode's normal stop action (`Esc` by default) to cancel the turn.
 ### Ask OpenCode to use the `agy` tool
 
 Send a normal chat message that explicitly names the `agy` tool. OpenCode
-delegates the task after you choose **Launch once**. Questions and permissions
+applies the same launch permission rule as `/agy`. Questions and permissions
 still appear in the same session, and AGY's result is part of the OpenCode
 conversation.
 

@@ -5,6 +5,10 @@
   "description": "Delegate complete tasks from OpenCode V2 to the official Antigravity agent over ACP.",
   "type": "module",
   "license": "MIT",
+  "author": {
+    "name": "Ari Suseno",
+    "url": "https://arisuseno.com"
+  },
   "exports": {
     ".": "./src/index.ts",
     "./tui": "./src/tui.ts",

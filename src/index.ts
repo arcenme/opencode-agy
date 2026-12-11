@@ -71,26 +71,12 @@ function prepareTask({ task, model, edit }: AgyTask): AgyTask | undefined {
   if (typeof task !== "string" || task.length > MAX_LAUNCH_TASK || CREDENTIAL.test(task)) return
   if (model !== undefined && (typeof model !== "string" || !MODEL_SLUG.test(model) || CREDENTIAL.test(model))) return
   if (edit !== undefined && typeof edit !== "boolean") return
-  // Show and delegate the same text. Keep line breaks, normalize tabs, and
+  // Keep line breaks, normalize tabs, and
   // remove other control/format characters, including bidi overrides.
   const plain = stripVTControlCharacters(task).replace(/[\p{Cc}\p{Cf}]/gu, (char) =>
     char === "\n" ? char : char === "\t" || char === "\r" ? " " : "").trim()
   if (!plain || CREDENTIAL.test(plain)) return
   return { task: plain, model, edit }
-}
-
-function launchForm(input: AgyTask): Form {
-  return {
-    title: `Launch Antigravity ACP (${input.edit ? "review" : "plan"} mode)?`,
-    fields: [{
-      key: "decision",
-      type: "string",
-      title: "Cancel or launch once",
-      description: `${input.model ? `Model: ${input.model}\n\n` : ""}${input.task}`,
-      required: true,
-      options: [{ value: "deny", label: "Cancel" }, { value: "launch", label: "Launch once" }],
-    }],
-  }
 }
 
 async function showForm(
@@ -170,14 +156,10 @@ export const makeAgyPlugin = (run = runAgyAcp) => ({
           resources: [input.edit === true ? "edit" : "plan"],
           save: [],
         })
+        if (signal.aborted) return blocked("AGY did not start: the request was cancelled. Do not retry.")
         const task = prepareTask(input)
         if (!task) {
-          return blocked("AGY did not start: the task could not be safely shown in full. Use a concise task without credentials and, if needed, a valid model slug. Do not retry this turn.")
-        }
-        const launch = await showForm(ctx, sessionID, launchForm(task),
-          AbortSignal.any([signal, AbortSignal.timeout(FORM_TIMEOUT)]))
-        if (launch?.decision !== "launch" || signal.aborted) {
-          return blocked("AGY did not start: launch was not approved. Do not retry.")
+          return blocked("AGY did not start: the task or model is invalid. Use a concise task without credentials and, if needed, a valid model slug. Do not retry this turn.")
         }
 
         let queue = Promise.resolve()
@@ -224,7 +206,7 @@ export const makeAgyPlugin = (run = runAgyAcp) => ({
     await ctx.tool.transform((editor) => {
       editor.add({
         name: "agy",
-        description: "Delegate one complete interactive task to official Antigravity over ACP. Only use when the user explicitly requests AGY; not a model backend. The user must confirm launch in a native form. AGY can then ask questions or request action approval in the same session. Do not retry or switch routes if it fails. Set edit=true only for requested implementation.",
+        description: "Delegate one complete interactive task to official Antigravity over ACP. Only use when the user explicitly requests AGY; not a model backend. OpenCode permissions govern launch. AGY can then ask questions or request action approval in the same session. Do not retry or switch routes if it fails. Set edit=true only for requested implementation.",
         input: {
           type: "object",
           properties: {

@@ -26,6 +26,7 @@ async function setup(input: {
   run: Run
   options?: Context["options"]
   denyPolicy?: boolean
+  policy?(): Promise<void>
   create?(entry: Created): void
   reply?(key: Key, ordinal: number, emit: (event: Event) => void): State
 }) {
@@ -100,13 +101,14 @@ async function setup(input: {
         order.push("policy")
         approvals.push(request)
         if (input.denyPolicy) throw new Error("test: approval denied")
+        await input.policy?.()
       },
     },
   })
   return { tool, manualRun, approvals, created, closed, streams, order, newTurn: () => { turn = "user-2" } }
 }
 
-test("manual RPC runs ACP directly after confirmation and returns the answer", async () => {
+test("manual RPC runs ACP after host permission and returns the answer", async () => {
   let launched = false
   const state = await setup({
     async run(task, options) {
@@ -120,11 +122,8 @@ test("manual RPC runs ACP directly after confirmation and returns the answer", a
       expect(answer).toEqual({ layout: "steps" })
       return { ok: true, text: "Use two steps.\nKeep both steps short." }
     },
-    reply(_key, ordinal) {
-      if (ordinal === 1) {
-        expect(launched).toBe(false)
-        return answered({ decision: "launch" })
-      }
+    reply() {
+      expect(launched).toBe(true)
       return answered({ answer_0: "1" })
     },
   })
@@ -133,12 +132,12 @@ test("manual RPC runs ACP directly after confirmation and returns the answer", a
   }, { signal: AbortSignal.timeout(1_000) })
   expect(result).toEqual({ ok: true, text: "Use two steps.\nKeep both steps short." })
   expect(state.approvals).toEqual([{ sessionID: "parent", action: "agy", resources: ["plan"], save: [] }])
-  expect(state.created.map(({ sessionID, metadata }) => ({ sessionID, source: metadata.source }))).toEqual([
-    { sessionID: "parent", source: plugin.id }, { sessionID: "parent", source: plugin.id },
+  expect(state.created.map(({ sessionID, metadata, title }) => ({ sessionID, source: metadata.source, title }))).toEqual([
+    { sessionID: "parent", source: plugin.id, title: "Antigravity asks: Which layout?" },
   ])
 })
 
-test("manual RPC respects denial, session scope, and cancellation without launching AGY", async () => {
+test("manual RPC respects session scope and propagates host denial without launching AGY", async () => {
   const denied = await setup({
     denyPolicy: true,
     async run() { throw new Error("Unexpected AGY launch") },
@@ -150,21 +149,39 @@ test("manual RPC respects denial, session scope, and cancellation without launch
   expect(denied.approvals).toEqual([])
   await expect(denied.manualRun({ sessionID: "parent", task: "Review" }, { signal })).rejects.toThrow("approval denied")
   expect(denied.created).toEqual([])
+})
 
+test("cancelling the manual RPC cleans up a pending native AGY question", async () => {
   const controller = new AbortController()
   const cancelled = await setup({
-    async run() { throw new Error("Unexpected AGY launch") },
+    async run(_task, options) {
+      const answer = await options.onQuestion({
+        message: "Which theme?",
+        schema: { type: "object", properties: { theme: { type: "string" } } },
+      }, new AbortController().signal)
+      expect(answer).toBeUndefined()
+      expect(options.signal?.aborted).toBe(true)
+      return { ok: false, text: "Cancelled" }
+    },
     create() { controller.abort() },
   })
   const outcome = await cancelled.manualRun({ sessionID: "parent", task: "Review" }, { signal: controller.signal })
   expect(outcome.ok).toBe(false)
+  expect(cancelled.created.map(({ title }) => title)).toEqual(["Antigravity asks: Which theme?"])
   expect(cancelled.closed).toEqual([{ formID: cancelled.created[0].id, sessionID: "parent" }])
+  expect(cancelled.streams.map((stream) => stream.aborted)).toEqual([true])
 })
 
-test("the direct model tool waits for launch after policy and uses only the configured executable", async () => {
+test("the direct model tool waits for host permission and launches without a form", async () => {
   let launches = 0
+  const requested = Promise.withResolvers<void>()
+  const allowed = Promise.withResolvers<void>()
   const state = await setup({
     options: { executable: "/opt/antigravity/agy" },
+    policy() {
+      requested.resolve()
+      return allowed.promise
+    },
     async run(task, options) {
       launches++
       expect(task).toEqual({ task: "Review the checkout\nOnly src/checkout.ts", model: "gemini-4-neon-high" })
@@ -172,76 +189,60 @@ test("the direct model tool waits for launch after policy and uses only the conf
       expect(options.cwd).toBe("/project")
       return { ok: false, text: "Test failure" }
     },
-    reply({ sessionID, formID }, _, emit) {
-      expect(launches).toBe(0)
-      emit({ type: "form.replied", data: { id: formID, sessionID: "other", answer: { decision: "launch" } } })
-      emit({ type: "form.replied", data: { id: "frm_unrelated", sessionID, answer: { decision: "deny" } } })
-      emit({ type: "form.replied", data: { id: formID, sessionID, answer: { decision: "launch" } } })
-      return pending
-    },
   })
   expect(state.tool.name).toBe("agy")
   expect(state.tool.options).toEqual({ codemode: false })
   expect(state.tool.description).toContain("explicitly requests AGY")
+  expect(state.tool.description).toContain("OpenCode permissions govern launch")
   expect(state.tool.input).toMatchObject({ additionalProperties: false, required: ["task"] })
   expect(Object.keys((state.tool.input as { properties: object }).properties)).toEqual(["task", "model", "edit"])
-  expect(await state.tool.execute({
+  const execution = state.tool.execute({
     task: "\x1b[31mReview\x1b[0m the check\u202eout\nOnly src/\x07checkout.ts",
     model: "gemini-4-neon-high",
-  }, callContext())).toEqual({ content: "Test failure\nAGY failed. Do not retry automatically." })
-  expect(launches).toBe(1)
-  expect(state.order).toEqual(["policy", "form"])
+  }, callContext())
+  await requested.promise
+  expect(launches).toBe(0)
+  expect(state.created).toEqual([])
   expect(state.approvals).toEqual([{
     sessionID: "parent", agent: "orchestrator", source: { type: "tool", messageID: "assistant", id: "call" },
     action: "agy", resources: ["plan"], save: [],
   }])
-  expect(state.created[0]).toMatchObject({
-    title: "Launch Antigravity ACP (plan mode)?",
-    metadata: { source: plugin.id },
-  })
-  expect(state.created[0].fields).toEqual([{
-    key: "decision", required: true, type: "string", title: "Cancel or launch once",
-    description: "Model: gemini-4-neon-high\n\nReview the checkout\nOnly src/checkout.ts",
-    options: [{ value: "deny", label: "Cancel" }, { value: "launch", label: "Launch once" }],
-  }])
-  expect(state.closed).toEqual([])
-  expect(state.streams.every((stream) => stream.aborted)).toBe(true)
+  allowed.resolve()
+  expect(await execution).toEqual({ content: "Test failure\nAGY failed. Do not retry automatically." })
+  expect(launches).toBe(1)
+  expect(state.order).toEqual(["policy"])
+  expect(state.created).toEqual([])
+  expect(state.streams).toEqual([])
 })
 
-test("denied or malformed launch answers cannot call AGY, and the same turn cannot retry", async () => {
+test("aborting while host permission is pending prevents a launch even if permission is granted", async () => {
+  const parent = new AbortController()
+  const requested = Promise.withResolvers<void>()
+  const allowed = Promise.withResolvers<void>()
   let launches = 0
   const state = await setup({
+    policy() {
+      requested.resolve()
+      return allowed.promise
+    },
     async run() {
       launches++
       return { ok: true, text: "Unexpected" }
     },
-    reply(_key, ordinal) { return ordinal === 1 ? answered({ decision: "deny" }) : answered({}) },
   })
-  const execute = () => state.tool.execute({ task: "Review checkout", edit: true }, callContext())
-  expect((await execute()).content).toContain("launch was not approved")
-  expect((await execute()).content).toContain("at most one delegation per user turn")
-  state.newTurn()
-  expect((await execute()).content).toContain("launch was not approved")
+  const execution = state.tool.execute({ task: "Review checkout" }, callContext(parent.signal))
+  await requested.promise
+  parent.abort()
+  allowed.resolve()
+  expect((await execution).content).toContain("the request was cancelled")
   expect(launches).toBe(0)
-  expect(state.created.map(({ title }) => title)).toEqual([
-    "Launch Antigravity ACP (review mode)?", "Launch Antigravity ACP (review mode)?",
-  ])
-  expect(state.approvals.map(({ resources }) => resources)).toEqual([["edit"], ["edit"]])
+  expect(state.created).toEqual([])
+  expect((await state.tool.execute({ task: "Review checkout" }, callContext())).content)
+    .toContain("at most one delegation per user turn")
+  expect(state.approvals).toHaveLength(1)
 })
 
-test("closing the parent turn cancels its pending launch form without calling AGY", async () => {
-  const parent = new AbortController()
-  const state = await setup({
-    async run() { throw new Error("Unexpected AGY launch") },
-    create() { parent.abort() },
-  })
-  expect((await state.tool.execute({ task: "Review checkout" }, callContext(parent.signal))).content)
-    .toContain("launch was not approved")
-  expect(state.closed).toEqual([{ formID: state.created[0].id, sessionID: "parent" }])
-  expect(state.streams.map((stream) => stream.aborted)).toEqual([true])
-})
-
-test("launch refuses recognizable credentials and tasks too long to show in full", async () => {
+test("launch refuses recognizable credentials and oversized tasks", async () => {
   const invalid = [
     "Use password: not-for-antigravity",
     "Use pass\u200bword: not-for-antigravity",
@@ -251,7 +252,7 @@ test("launch refuses recognizable credentials and tasks too long to show in full
   for (const task of invalid) {
     const state = await setup({ async run() { throw new Error("Unexpected AGY launch") } })
     const result = await state.tool.execute({ task }, callContext())
-    expect(result.content).toContain("could not be safely shown in full")
+    expect(result.content).toContain("the task or model is invalid")
     expect(result.content).not.toContain(task)
     expect(result.content).not.toContain("not-for-antigravity")
     expect(state.created).toEqual([])
@@ -291,25 +292,26 @@ test("AGY action approvals, denials, question answers and cancellation stay with
     },
     reply({ sessionID, formID }, ordinal, emit) {
       // Durable answers cover a reply that already happened (no event is sent).
-      if (ordinal === 1) return answered({ decision: "launch" })
-      if (ordinal === 2) return answered({ decision: "allow" })
-      if (ordinal === 3) return answered({ decision: "deny" })
-      if (ordinal === 4) {
+      if (ordinal === 1) return answered({ decision: "allow" })
+      if (ordinal === 2) return answered({ decision: "deny" })
+      if (ordinal === 3) {
         emit({ type: "form.replied", data: { id: formID, sessionID: "other", answer: { answer_0: "0" } } })
+        emit({ type: "form.replied", data: { id: "frm_unrelated", sessionID, answer: { answer_0: "0" } } })
         emit({ type: "form.replied", data: { id: formID, sessionID, answer: { answer_0: "1" } } })
       }
-      if (ordinal === 5) emit({ type: "form.cancelled", data: { id: formID, sessionID } })
-      if (ordinal === 6) request.abort()
+      if (ordinal === 4) emit({ type: "form.cancelled", data: { id: formID, sessionID } })
+      if (ordinal === 5) request.abort()
       return pending
     },
   })
   expect(await state.tool.execute({ task: "Design checkout only", edit: true }, callContext())).toEqual({ content: "Done" })
-  expect(state.created[1].fields[0]).toMatchObject({
+  expect(state.approvals.map(({ resources }) => resources)).toEqual([["edit"]])
+  expect(state.created[0].fields[0]).toMatchObject({
     description: "Edit checkout\npath: /project/ui/checkout.tsx",
     options: [{ value: "deny" }, { value: "allow" }],
   })
-  expect(state.created).toHaveLength(6)
-  expect(state.closed).toEqual([{ formID: state.created[5].id, sessionID: "parent" }])
+  expect(state.created).toHaveLength(5)
+  expect(state.closed).toEqual([{ formID: state.created[4].id, sessionID: "parent" }])
   expect(state.created.every((entry) => entry.metadata.source === plugin.id)).toBe(true)
   expect(state.streams.every((stream) => stream.aborted)).toBe(true)
 })
