@@ -1,10 +1,11 @@
 import { expect, test } from "bun:test"
 import plugin, { makeAgyPlugin } from "../src/index"
-import tui from "../src/tui"
+import { AgyRpc } from "../src/rpc"
 
 type Context = Parameters<typeof plugin.setup>[0]
 type Tool = Parameters<Parameters<Parameters<Context["tool"]["transform"]>[0]>[0]["add"]>[0]
 type Run = NonNullable<Parameters<typeof makeAgyPlugin>[0]>
+type ManualRun = Parameters<Context["rpc"]["register"]>[1]["run"]
 type SessionForm = Context["session"]["form"]
 type Key = Parameters<SessionForm["get"]>[0]
 type Created = Parameters<SessionForm["create"]>[0]
@@ -29,6 +30,7 @@ async function setup(input: {
   reply?(key: Key, ordinal: number, emit: (event: Event) => void): State
 }) {
   let tool!: Tool
+  let manualRun!: ManualRun
   let turn = "user-1"
   const approvals: Parameters<Context["permission"]["assert"]>[0][] = []
   const created: Created[] = []
@@ -39,11 +41,19 @@ async function setup(input: {
   const emit = (event: Event) => { for (const listener of listeners) listener(event) }
   const instance = makeAgyPlugin(input.run)
   await instance.setup({
+    location: { directory: "/project" },
     ...(input.options ? { options: input.options } : {}),
+    rpc: { async register(definition, handlers) {
+      expect(definition).toBe(AgyRpc)
+      manualRun = handlers.run
+    } },
     tool: { async transform(fn) { fn({ add: (value) => { tool = value } }) } },
     session: {
       async get({ sessionID }) {
-        return { location: { directory: "/project" }, parentID: sessionID === "child" ? "parent" : undefined }
+        return {
+          location: { directory: sessionID === "other-project" ? "/other-project" : "/project" },
+          parentID: sessionID === "child" ? "parent" : undefined,
+        }
       },
       async context() {
         return [{ id: "previous", type: "user" }, { id: turn, type: "user" }, { id: "assistant", type: "assistant" }]
@@ -93,46 +103,62 @@ async function setup(input: {
       },
     },
   })
-  return { tool, approvals, created, closed, streams, order, newTurn: () => { turn = "user-2" } }
+  return { tool, manualRun, approvals, created, closed, streams, order, newTurn: () => { turn = "user-2" } }
 }
 
-test("TUI only refreshes the AGY form cache and unsubscribes on cleanup", () => {
-  type TuiContext = Parameters<typeof tui.setup>[0]
-  type FormHandler = Parameters<TuiContext["data"]["on"]>[1]
-  let formCreated!: FormHandler
-  let unsubscribed = false
-  const formCache: string[] = []
-  const nativeCalls: string[] = []
-  const ctx = {
-    get keymap() { nativeCalls.push("keymap"); throw new Error("No native slash registration") },
-    get client() { nativeCalls.push("client"); throw new Error("No native session or shell calls") },
-    get ui() { nativeCalls.push("ui"); throw new Error("No native route changes") },
-    data: {
-      on(type, callback) {
-        expect(type).toBe("form.created")
-        formCreated = callback
-        return () => { unsubscribed = true }
-      },
-      session: { form: {
-        invalidate(id, location) { formCache.push(`invalidate ${id} ${location?.directory}`) },
-        async sync(id, location) { formCache.push(`sync ${id} ${location?.directory}`) },
-      } },
+test("manual RPC runs ACP directly after confirmation and returns the answer", async () => {
+  let launched = false
+  const state = await setup({
+    async run(task, options) {
+      launched = true
+      expect(task).toEqual({ task: "Review checkout", model: "gemini-4-neon-high", edit: false })
+      expect(options.cwd).toBe("/project")
+      const answer = await options.onQuestion({
+        message: "Which layout?",
+        schema: { type: "object", properties: { layout: { type: "string", enum: ["one-page", "steps"] } } },
+      }, options.signal!)
+      expect(answer).toEqual({ layout: "steps" })
+      return { ok: true, text: "Use two steps.\nKeep both steps short." }
     },
-  } satisfies TuiContext & { keymap: never; client: never; ui: never }
-  const stop = tui.setup(ctx)
-  expect(tui.id).toBe("opencode-agy")
-  expect(plugin.id).toBe(tui.id)
-  formCreated({ data: { form: { sessionID: "other" } } })
-  formCreated({ data: { form: { sessionID: "other", metadata: { source: "other-plugin" } } } })
-  expect(formCache).toEqual([])
-  formCreated({
-    location: { directory: "/project" },
-    data: { form: { sessionID: "parent", metadata: { source: plugin.id } } },
+    reply(_key, ordinal) {
+      if (ordinal === 1) {
+        expect(launched).toBe(false)
+        return answered({ decision: "launch" })
+      }
+      return answered({ answer_0: "1" })
+    },
   })
-  expect(formCache).toEqual(["invalidate parent /project", "sync parent /project"])
-  expect(nativeCalls).toEqual([])
-  stop()
-  expect(unsubscribed).toBe(true)
+  const result = await state.manualRun({
+    sessionID: "parent", task: "Review checkout", model: "gemini-4-neon-high", edit: false,
+  }, { signal: AbortSignal.timeout(1_000) })
+  expect(result).toEqual({ ok: true, text: "Use two steps.\nKeep both steps short." })
+  expect(state.approvals).toEqual([{ sessionID: "parent", action: "agy", resources: ["plan"], save: [] }])
+  expect(state.created.map(({ sessionID, metadata }) => ({ sessionID, source: metadata.source }))).toEqual([
+    { sessionID: "parent", source: plugin.id }, { sessionID: "parent", source: plugin.id },
+  ])
+})
+
+test("manual RPC respects denial, session scope, and cancellation without launching AGY", async () => {
+  const denied = await setup({
+    denyPolicy: true,
+    async run() { throw new Error("Unexpected AGY launch") },
+  })
+  const signal = AbortSignal.timeout(1_000)
+  for (const sessionID of ["other-project", "child"]) {
+    expect((await denied.manualRun({ sessionID, task: "Review" }, { signal })).ok).toBe(false)
+  }
+  expect(denied.approvals).toEqual([])
+  await expect(denied.manualRun({ sessionID: "parent", task: "Review" }, { signal })).rejects.toThrow("approval denied")
+  expect(denied.created).toEqual([])
+
+  const controller = new AbortController()
+  const cancelled = await setup({
+    async run() { throw new Error("Unexpected AGY launch") },
+    create() { controller.abort() },
+  })
+  const outcome = await cancelled.manualRun({ sessionID: "parent", task: "Review" }, { signal: controller.signal })
+  expect(outcome.ok).toBe(false)
+  expect(cancelled.closed).toEqual([{ formID: cancelled.created[0].id, sessionID: "parent" }])
 })
 
 test("the direct model tool waits for launch after policy and uses only the configured executable", async () => {

@@ -2,10 +2,9 @@ import { randomUUID } from "node:crypto"
 import { stripVTControlCharacters } from "node:util"
 import { runAgyAcp, type AgyTask } from "./acp"
 import { permissionForm, questionForm, type Form, type FormAnswer } from "./forms"
+import { AGY_PLUGIN_ID, AgyRpc, MAX_LAUNCH_TASK, type AgyRunInput, type AgyRunOutput } from "./rpc"
 
-const ID = "opencode-agy"
 const FORM_TIMEOUT = 5 * 60_000
-const MAX_LAUNCH_TASK = 3_000
 const MODEL_SLUG = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u
 // Defense in depth for obvious credentials. The tool must not be given secrets
 // in the first place; arbitrary secrets cannot be detected from text alone.
@@ -16,6 +15,8 @@ type FormEvent =
   | { type: "form.cancelled"; data: { id: string; sessionID: string } }
 type FormKey = { sessionID: string; formID: string }
 type FormState = { status: "pending" | "cancelled" } | { status: "answered"; answer: FormAnswer }
+type Session = { parentID?: string; location: { directory: string } }
+type ToolSource = { type: "tool"; messageID: string; id: string }
 
 type ToolContext = {
   sessionID: string
@@ -26,7 +27,13 @@ type ToolContext = {
   progress?(input: { status: string }): Promise<void>
 }
 type PluginContext = {
+  location: { directory: string }
   options?: { executable?: string }
+  rpc: {
+    register(definition: typeof AgyRpc, handlers: {
+      run(input: AgyRunInput, context: { signal: AbortSignal }): Promise<AgyRunOutput>
+    }): Promise<unknown>
+  }
   tool: {
     transform(callback: (editor: { add(definition: {
       name: string
@@ -37,7 +44,7 @@ type PluginContext = {
     }): void }) => void): Promise<unknown>
   }
   session: {
-    get(input: { sessionID: string }): Promise<{ parentID?: string; location: { directory: string } }>
+    get(input: { sessionID: string }): Promise<Session>
     context(input: { sessionID: string }): Promise<readonly { id: string; type: string }[]>
     form: {
       create(input: Form & { id: string; sessionID: string; metadata: { source: string } }): Promise<unknown>
@@ -51,8 +58,8 @@ type PluginContext = {
   permission: {
     assert(input: {
       sessionID: string
-      agent: string
-      source: { type: "tool"; messageID: string; id: string }
+      agent?: string
+      source?: ToolSource
       action: string
       resources: string[]
       save: string[]
@@ -115,7 +122,7 @@ async function showForm(
     }
   })().catch(stop)
   try {
-    await ctx.session.form.create({ ...form, sessionID, id: formID, metadata: { source: ID } })
+    await ctx.session.form.create({ ...form, sessionID, id: formID, metadata: { source: AGY_PLUGIN_ID } })
     // An unusually fast reply could happen before the subscription is ready.
     // Check durable state too; never rely only on the event.
     const { state } = await ctx.session.form.get(key)
@@ -135,12 +142,84 @@ async function showForm(
 }
 
 export const makeAgyPlugin = (run = runAgyAcp) => ({
-  id: ID,
+  id: AGY_PLUGIN_ID,
 
   async setup(ctx: PluginContext) {
     // Claim a turn before either approval or a child process. Never retry it.
     const lastDelegation = new Map<string, string>()
     const running = new Set<string>()
+    const blocked = (text: string): AgyRunOutput => ({ ok: false, text })
+
+    async function delegate(input: AgyTask, session: Session, request: {
+      sessionID: string
+      signal: AbortSignal
+      agent?: string
+      source?: ToolSource
+      progress?: ToolContext["progress"]
+    }): Promise<AgyRunOutput> {
+      const { sessionID, signal, agent, source, progress } = request
+      if (signal.aborted) return blocked("AGY did not start: the request was cancelled.")
+      if (running.has(sessionID)) return blocked("An AGY task is already active in this session.")
+      running.add(sessionID)
+      try {
+        await ctx.permission.assert({
+          sessionID,
+          ...(agent === undefined ? {} : { agent }),
+          ...(source === undefined ? {} : { source }),
+          action: "agy",
+          resources: [input.edit === true ? "edit" : "plan"],
+          save: [],
+        })
+        const task = prepareTask(input)
+        if (!task) {
+          return blocked("AGY did not start: the task could not be safely shown in full. Use a concise task without credentials and, if needed, a valid model slug. Do not retry this turn.")
+        }
+        const launch = await showForm(ctx, sessionID, launchForm(task),
+          AbortSignal.any([signal, AbortSignal.timeout(FORM_TIMEOUT)]))
+        if (launch?.decision !== "launch" || signal.aborted) {
+          return blocked("AGY did not start: launch was not approved. Do not retry.")
+        }
+
+        let queue = Promise.resolve()
+        let forms = 0
+        function present<T>(interaction: { form: Form; resolve(answer: FormAnswer | undefined): T } | undefined, requestSignal: AbortSignal) {
+          if (!interaction || signal.aborted || requestSignal.aborted || forms >= 12) return Promise.resolve(undefined)
+          forms++
+          const result = queue.then(async () => {
+            if (signal.aborted || requestSignal.aborted) return undefined
+            const answer = await showForm(ctx, sessionID, interaction.form,
+              AbortSignal.any([signal, requestSignal, AbortSignal.timeout(FORM_TIMEOUT)]))
+            return interaction.resolve(answer)
+          })
+          queue = result.then(() => undefined, () => undefined)
+          return result
+        }
+        await progress?.({ status: "Antigravity ACP is working" })
+        if (signal.aborted) return blocked("AGY did not start: the request was cancelled. Do not retry.")
+        const result = await run(task, {
+          cwd: session.location.directory,
+          signal,
+          executable: ctx.options?.executable,
+          onPermission: (request, requestSignal) => present(permissionForm(request), requestSignal),
+          onQuestion: (request, requestSignal) => present(questionForm(request), requestSignal),
+        })
+        const failure = result.ok ? "" : "\nAGY failed. Do not retry automatically."
+        return { ok: result.ok, text: `${result.text}${failure}` }
+      } finally {
+        running.delete(sessionID)
+      }
+    }
+
+    await ctx.rpc.register(AgyRpc, {
+      async run({ sessionID, ...task }, { signal }) {
+        const session = await ctx.session.get({ sessionID }).catch(() => undefined)
+        if (!session || session.location.directory !== ctx.location.directory) {
+          return blocked("Open the session in its project before running /agy.")
+        }
+        if (session.parentID) return blocked("Run /agy from a parent session, not a child session.")
+        return delegate(task, session, { sessionID, signal })
+      },
+    })
 
     await ctx.tool.transform((editor) => {
       editor.add({
@@ -171,54 +250,12 @@ export const makeAgyPlugin = (run = runAgyAcp) => ({
             return { content: "AGY did not start: at most one delegation per user turn. Do not retry." }
           }
           lastDelegation.set(sessionID, turn)
-          running.add(sessionID)
-          try {
-            await ctx.permission.assert({
-              sessionID,
-              agent,
-              source: { type: "tool", messageID, id },
-              action: "agy",
-              resources: [input.edit === true ? "edit" : "plan"],
-              save: [],
-            })
-            const task = prepareTask(input)
-            if (!task) {
-              return { content: "AGY did not start: the task could not be safely shown in full. Use a concise task without credentials and, if needed, a valid model slug. Do not retry this turn." }
-            }
-            const launch = await showForm(ctx, sessionID, launchForm(task),
-              AbortSignal.any([signal, AbortSignal.timeout(FORM_TIMEOUT)]))
-            if (launch?.decision !== "launch" || signal.aborted) {
-              return { content: "AGY did not start: launch was not approved. Do not retry." }
-            }
-
-            let queue = Promise.resolve()
-            let forms = 0
-            function present<T>(interaction: { form: Form; resolve(answer: FormAnswer | undefined): T } | undefined, requestSignal: AbortSignal) {
-              if (!interaction || signal.aborted || requestSignal.aborted || forms >= 12) return Promise.resolve(undefined)
-              forms++
-              const result = queue.then(async () => {
-                if (signal.aborted || requestSignal.aborted) return undefined
-                const answer = await showForm(ctx, sessionID, interaction.form,
-                  AbortSignal.any([signal, requestSignal, AbortSignal.timeout(FORM_TIMEOUT)]))
-                return interaction.resolve(answer)
-              })
-              queue = result.then(() => undefined, () => undefined)
-              return result
-            }
-            await context.progress?.({ status: "Antigravity ACP is working" })
-            if (signal.aborted) return { content: "AGY did not start: the request was cancelled. Do not retry." }
-            const result = await run(task, {
-              cwd: session.location.directory,
-              signal,
-              executable: ctx.options?.executable,
-              onPermission: (request, requestSignal) => present(permissionForm(request), requestSignal),
-              onQuestion: (request, requestSignal) => present(questionForm(request), requestSignal),
-            })
-            const failure = result.ok ? "" : "\nAGY failed. Do not retry automatically."
-            return { content: `${result.text}${failure}` }
-          } finally {
-            running.delete(sessionID)
-          }
+          const result = await delegate(input, session, {
+            sessionID, agent, signal,
+            source: { type: "tool", messageID, id },
+            progress: context.progress ? (state) => context.progress!(state) : undefined,
+          })
+          return { content: result.text }
         },
       })
     })

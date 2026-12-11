@@ -37,38 +37,65 @@ tested on Linux with OpenCode 2.5.1 and Antigravity CLI 1.5.27.
 
 ## Use AGY in OpenCode
 
-1. **Open an OpenCode session in your project.** Send a normal chat message that
-   explicitly asks for the `agy` tool. This plugin does not add a `/agy` command.
+Both methods use the same interactive ACP connection. Use `/agy` for a direct
+handoff, or ask OpenCode to use the `agy` tool as part of a broader task.
+
+### Run `/agy` directly
+
+1. **Enter `/agy` followed by your task** in the OpenCode prompt. The shortcut
+   sends the task directly to Antigravity without an OpenCode model turn.
 2. **Review the task.** Check the brief, mode, and model (if specified) in the
    launch form. Select **Launch once** to start or **Cancel** to stop.
 3. **Respond in the same session.** Answer any AGY questions in OpenCode. If AGY
    asks for permission to take an action, review it before choosing
    **Allow once** or **Deny**.
+4. **Read the result.** When AGY finishes, enter `/agy-result`. For longer
+   results, enter `/agy-result 2` to open page two. The result is kept in the
+   current terminal UI, not added to the chat transcript.
 
-### Prompts to try
+#### Commands to try
 
 **Review without editing**
 
-> Use the `agy` tool to review `src/checkout/`. Do not edit files. Ask me whether
-> to prioritize mobile layout or the number of checkout steps.
+```text
+/agy Review src/checkout/. Ask whether to prioritize mobile layout or fewer steps.
+```
 
-**Implement a scoped change**
+**Edit specific files**
 
-> Use the `agy` tool to make the checkout form responsive. Only edit
-> `src/checkout/Checkout.tsx` and `src/checkout/checkout.css`.
+```text
+/agy --edit Make the checkout responsive. Edit only src/checkout/Checkout.tsx and src/checkout/checkout.css.
+```
 
 **Pick an AGY model**
 
-> Use the `agy` tool with `gemini-4-neon-high` to review `src/checkout/`. Do not
-> edit files.
+```text
+/agy --model gemini-4-neon-high Review src/checkout/.
+```
 
 Use `agy models` in your terminal to see the slugs available to your account.
-If you omit the model, AGY uses its own default.
+If you omit `--model`, AGY uses its default. Omit `--edit` to stay in plan mode.
+
+Use `/agy-cancel` to stop a shortcut run.
+
+### Ask OpenCode to use the `agy` tool
+
+Send a normal chat message that explicitly names the `agy` tool. OpenCode
+delegates the task after you choose **Launch once**. Questions and permissions
+still appear in the same session, and AGY's result is part of the OpenCode
+conversation. You do not need `/agy-result` for this method.
+
+#### Prompts to try
+
+> Use the `agy` tool to review `src/checkout/` without editing files. Ask me
+> whether to prioritize mobile layout or fewer steps.
+
+> Use the `agy` tool to make checkout responsive. Edit only
+> `src/checkout/Checkout.tsx` and `src/checkout/checkout.css`.
 
 ## What runs
 
-- **Plan mode by default.** To make changes, explicitly ask AGY to edit and
-  name the files it should work on. Implementation uses AGY's review mode.
+- **Edits use review mode.** Name the files AGY should change.
 - **Your permission settings still apply.** OpenCode can block the launch, and
   AGY decides which actions need review under its own rules. The plugin does
   not approve actions for you. ACP does not restrict filesystem access.
