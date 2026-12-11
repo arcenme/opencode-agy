@@ -37,21 +37,23 @@ tested on Linux with OpenCode 2.5.1 and Antigravity CLI 1.5.27.
 
 ## Use AGY in OpenCode
 
-Both methods use the same interactive ACP connection. Use `/agy` for a direct
-handoff, or ask OpenCode to use the `agy` tool as part of a broader task.
+Both methods ask the OpenCode agent to call the same interactive `agy` tool.
+Use `/agy` as a shortcut for a standalone task, or ask for `agy` in a regular
+chat message as part of a broader task.
 
-### Run `/agy` directly
+### Run `/agy`
 
 1. **Enter `/agy` followed by your task** in the OpenCode prompt. The shortcut
-   sends the task directly to Antigravity without an OpenCode model turn.
+   starts a normal OpenCode turn and asks the agent to call the `agy` tool.
 2. **Review the task.** Check the brief, mode, and model (if specified) in the
    launch form. Select **Launch once** to start or **Cancel** to stop.
 3. **Respond in the same session.** Answer any AGY questions in OpenCode. If AGY
    asks for permission to take an action, review it before choosing
    **Allow once** or **Deny**.
-4. **Read the result.** When AGY finishes, enter `/agy-result`. For longer
-   results, enter `/agy-result 2` to open page two. The result is kept in the
-   current terminal UI, not added to the chat transcript.
+4. **Read the result in chat.** The tool result is part of the conversation.
+   No separate dialog opens when AGY finishes. To reopen the last AGY result
+   in the current session, use `/agy-latest`. For longer results, use
+   `/agy-latest 2` to open page two.
 
 #### Commands to try
 
@@ -76,14 +78,14 @@ handoff, or ask OpenCode to use the `agy` tool as part of a broader task.
 Use `agy models` in your terminal to see the slugs available to your account.
 If you omit `--model`, AGY uses its default. Omit `--edit` to stay in plan mode.
 
-Use `/agy-cancel` to stop a shortcut run.
+Use OpenCode's normal stop action (`Esc` by default) to cancel the turn.
 
 ### Ask OpenCode to use the `agy` tool
 
 Send a normal chat message that explicitly names the `agy` tool. OpenCode
 delegates the task after you choose **Launch once**. Questions and permissions
 still appear in the same session, and AGY's result is part of the OpenCode
-conversation. You do not need `/agy-result` for this method.
+conversation.
 
 #### Prompts to try
 

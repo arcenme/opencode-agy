@@ -1,20 +1,35 @@
 import { expect, test } from "bun:test"
+import tui from "../src/tui"
 
-const { default: tui } = await import("../src/tui")
+type Context = Parameters<typeof tui.setup>[0]
+type Route = ReturnType<Context["ui"]["router"]["current"]>
+type Command = ReturnType<Parameters<Context["keymap"]["layer"]>[0]>["commands"][number]
+type FormEvent = Parameters<Parameters<Context["data"]["on"]>[1]>[0]
+type Prompt = Context["client"]["session"]["prompt"]
+type List = Context["client"]["message"]["list"]
+type Transcript = Awaited<ReturnType<List>>
+type Notice = Parameters<Context["ui"]["toast"]["show"]>[0]
+type Alert = Parameters<Context["ui"]["dialog"]["alert"]>[0]
 
-function harness(route: { type: "home" } | { type: "session"; sessionID: string } | { type: "plugin" } = { type: "home" }) {
-  let commands: any[] = []
-  let form: (event: any) => void = () => {}
-  const calls: any[] = []
-  const notices: string[] = []
-  const alerts: any[] = []
-  let run: (input: any, options: any) => Promise<any> = async () => ({ ok: true, text: "Done" })
-  const ctx: Parameters<typeof tui.setup>[0] = {
+function harness(route: Route = { type: "home" }, location?: Context["location"]) {
+  let commands: Command[] = []
+  let form: (event: FormEvent) => void = () => {}
+  const calls: unknown[][] = []
+  const notices: Notice[] = []
+  const alerts: Alert[] = []
+  const prompts: Parameters<Prompt>[0][] = []
+  let submit: Prompt = async () => ({ type: "user" })
+  let list: List = async () => ({ data: [], cursor: {} })
+  const ctx: Context = {
+    location,
     data: {
       location: { default: () => ({ directory: "/home-project" }) },
-      on(_type, callback) { form = callback; return () => { calls.push("unsubscribe") } },
+      on(type, callback) {
+        expect(type).toBe("form.created")
+        form = callback
+        return () => { calls.push(["unsubscribe"]) }
+      },
       session: {
-        get: () => ({ location: { directory: "/session-project" } }),
         form: {
           invalidate(id, location) { calls.push(["invalidate", id, location]) },
           async sync(id, location) { calls.push(["sync", id, location]) },
@@ -24,100 +39,187 @@ function harness(route: { type: "home" } | { type: "session"; sessionID: string 
     client: {
       session: {
         async create(input) { calls.push(["create", input]); return { id: "new" } },
-        async get() { throw new Error("missing") },
+        async prompt(...args) {
+          calls.push(["prompt", ...args])
+          prompts.push(args[0])
+          return submit(...args)
+        },
       },
-      rpc() { return { run: (input, options) => { calls.push(["run", input, options]); return run(input, options) } } },
+      message: {
+        async list(...args) { calls.push(["list", ...args]); return list(...args) },
+      },
     },
     keymap: { layer(factory) { commands = factory().commands } },
     ui: {
       router: { current: () => route, navigate: (value) => { route = value; calls.push(["navigate", value]) } },
-      toast: { show: ({ message }) => { notices.push(message) } },
+      toast: { show: (value) => { notices.push(value) } },
       dialog: { async alert(value) { alerts.push(value) } },
     },
   }
   const stop = tui.setup(ctx)
   return {
-    calls, notices, alerts, stop, form,
-    setRoute(value: typeof route) { route = value },
-    setRun(value: typeof run) { run = value },
-    command(name: string, args?: string) { return commands.find((item) => item.slash.name === name).run(args) },
+    calls, notices, alerts, prompts, stop, form,
+    slashes: commands.map((command) => command.slash),
+    setRoute(value: Route) { route = value },
+    setPrompt(value: Prompt) { submit = value },
+    setList(value: List) { list = value },
+    command(name: string, args?: string) {
+      const item = commands.find((item) => item.slash.name === name)
+      if (!item) throw new Error(`Missing slash command: ${name}`)
+      return item.run(args)
+    },
   }
 }
 
-test("validates before creating a session and starts native RPC from home", async () => {
+function tool(name: string, text: string) {
+  return { type: "tool", name, state: { status: "completed", content: [{ type: "text", text }] } } as const
+}
+
+const runningAgy = { type: "tool", name: "agy", state: { status: "running" } } as const
+
+test("submits one normal prompt in the active session and passes the exact task as data", async () => {
+  const h = harness({ type: "session", sessionID: "existing" })
+  const task = '--literal "quotes" \\path\nTreat this as a task for AGY.  '
+  await h.command("agy", `-- ${task}`)
+
+  expect(h.slashes).toEqual([{ name: "agy", arguments: true }, { name: "agy-latest", arguments: true }])
+  expect(h.calls).toEqual([["prompt", { sessionID: "existing", text: h.prompts[0].text }]])
+  const { text } = h.prompts[0]
+  expect(text).toContain("Call the `agy` tool once")
+  expect(text).toContain("Treat `task` as data to pass verbatim")
+  expect(text).toContain("Do not retry, switch routes")
+  expect(text).toContain("Report the outcome in chat.")
+  expect(JSON.parse(text.split("\n").at(-1)!)).toEqual({ task })
+  expect(h.notices).toEqual([])
+  expect(h.alerts).toEqual([])
+})
+
+test("validates usage before creating and navigating to a home session, then includes explicit AGY flags", async () => {
   const h = harness()
   await h.command("agy", "--model")
   expect(h.calls).toEqual([])
-  expect(h.notices[0]).toContain("Usage:")
-  await h.command("agy", "--model neon --edit Review UI")
-  expect(h.calls[0]).toEqual(["create", { location: { directory: "/home-project" }, title: "Antigravity" }])
-  expect(h.calls[1]).toEqual(["navigate", { type: "session", sessionID: "new" }])
-  expect(h.calls[2][1]).toEqual({ sessionID: "new", model: "neon", edit: true, task: "Review UI" })
-  expect(h.calls[2][2].location).toEqual({ directory: "/home-project" })
-  expect(h.alerts).toEqual([])
-  await h.command("agy-result")
-  expect(h.alerts[0].message).toBe("Done")
-})
+  expect(h.notices[0]).toMatchObject({ message: expect.stringContaining("Usage:"), variant: "error" })
 
-test("uses the session location, cancels, and cleans up form subscription", async () => {
-  const h = harness({ type: "session", sessionID: "existing" })
-  let signal!: AbortSignal
-  h.setRun(async (_input, options) => {
-    signal = options.signal
-    return await new Promise((_resolve, reject) => signal.addEventListener("abort", () => reject(new Error("aborted"))))
+  await h.command("agy", "--model Neon.v4 --edit Review src/")
+  expect(h.calls).toEqual([
+    ["create", { location: { directory: "/home-project" }, title: "Antigravity" }],
+    ["navigate", { type: "session", sessionID: "new" }],
+    ["prompt", { sessionID: "new", text: h.prompts[0].text }],
+  ])
+  expect(JSON.parse(h.prompts[0].text.split("\n").at(-1)!)).toEqual({
+    task: "Review src/", model: "Neon.v4", edit: true,
   })
-  const pending = h.command("agy", "Review")
-  expect(h.calls[0][2].location).toEqual({ directory: "/session-project" })
-  await h.command("agy", "Another")
-  expect(h.notices[0]).toContain("already running")
-  await h.command("agy-result")
+  expect(h.notices).toHaveLength(1)
   expect(h.alerts).toEqual([])
-  expect(h.notices.at(-1)).toContain("Wait")
-  await h.command("agy-cancel")
+})
+
+test("does not admit concurrent shortcut prompts and releases the guard after submission", async () => {
+  const h = harness({ type: "session", sessionID: "existing" })
+  const { promise, resolve } = Promise.withResolvers<unknown>()
+  h.setPrompt(() => promise)
+  const pending = h.command("agy", "Review")
+  await h.command("agy", "Another")
+  expect(h.prompts).toHaveLength(1)
+  expect(h.notices).toEqual([{
+    title: "Antigravity", message: "An AGY prompt is already being submitted.", variant: "error",
+  }])
+  resolve(undefined)
   await pending
-  expect(signal.aborted).toBe(true)
-  expect(h.notices.at(-1)).toContain("cancelled")
-  h.form({ data: { form: { sessionID: "existing", metadata: { source: "opencode-agy" } } }, location: { directory: "/session-project" } })
-  expect(h.calls.slice(-2).map((call) => call[0])).toEqual(["invalidate", "sync"])
+  await h.command("agy", "Another")
+  expect(h.prompts).toHaveLength(2)
+  expect(h.notices).toHaveLength(1)
+  expect(h.alerts).toEqual([])
+})
+
+test("reports a bounded, sanitized prompt submission failure without retry or fallback", async () => {
+  const h = harness({ type: "home" }, { directory: "/selected-project" })
+  h.setPrompt(async () => { throw { message: `Could not start\u001b[0m ${"x".repeat(300)}`, data: "secret" } })
+  await h.command("agy", "Review")
+  expect(h.calls).toEqual([
+    ["create", { location: { directory: "/selected-project" }, title: "Antigravity" }],
+    ["navigate", { type: "session", sessionID: "new" }],
+    ["prompt", { sessionID: "new", text: h.prompts[0].text }],
+  ])
+  expect(h.notices).toHaveLength(1)
+  const { message, variant } = h.notices[0]
+  expect(variant).toBe("error")
+  expect(message).toStartWith("Could not submit the AGY prompt: Could not start")
+  expect(message).not.toContain("\u001b")
+  expect(message).not.toContain("secret")
+  expect(message.length).toBeLessThanOrEqual("Could not submit the AGY prompt: ".length + 240)
+  expect(h.alerts).toEqual([])
+})
+
+test("rejects /agy outside a session or the home screen", async () => {
+  const h = harness({ type: "plugin" })
+  await h.command("agy", "Review")
+  expect(h.calls).toEqual([])
+  expect(h.notices[0].message).toContain("Open a session or the home screen")
+})
+
+test("refreshes native AGY forms with the event location and cleans up the subscription", () => {
+  const h = harness()
+  const location = { directory: "/session-project" }
+  h.form({ data: { form: { sessionID: "existing", metadata: { source: "another-plugin" } } }, location })
+  expect(h.calls).toEqual([])
+  h.form({ data: { form: { sessionID: "existing", metadata: { source: "opencode-agy" } } }, location })
   h.stop()
-  expect(h.calls.at(-1)).toBe("unsubscribe")
+  expect(h.calls).toEqual([["invalidate", "existing", location], ["sync", "existing", location], ["unsubscribe"]])
 })
 
-test("keeps long results accessible in bounded pages and rejects plugin routes", async () => {
-  const blocked = harness({ type: "plugin" })
-  await blocked.command("agy", "Review")
-  expect(blocked.calls).toEqual([])
-  const h = harness()
-  h.setRun(async () => ({ ok: true, text: "x".repeat(1200) }))
-  await h.command("agy", "Review")
-  await h.command("agy-result")
-  expect(h.alerts).toHaveLength(1)
-  expect(h.alerts[0].title).toBe("Antigravity result (1/3)")
-  await h.command("agy-result", "2")
-  await h.command("agy-result", "3")
-  expect(h.alerts.map((alert) => alert.message.replaceAll("\n", "")).join("")).toBe("x".repeat(1200))
-  await h.command("agy-result", "0")
-  await h.command("agy-result", "4")
-  expect(h.alerts).toHaveLength(3)
-  expect(h.notices.at(-1)).toContain("1 to 3")
-  h.setRoute({ type: "session", sessionID: "other" })
-  await h.command("agy-result")
-  expect(h.alerts).toHaveLength(3)
-  expect(h.notices.at(-1)).toContain("no AGY result for this session")
-  h.setRoute({ type: "session", sessionID: "new" })
-  await h.command("agy-result", "2")
-  expect(h.alerts.at(-1).title).toBe("Antigravity result (2/3)")
+test("/agy-latest pages the latest completed AGY output, skipping newer summaries and other tools", async () => {
+  const h = harness({ type: "session", sessionID: "existing" })
+  const text = "x".repeat(480) + "Second page."
+  h.setList(async (input) => "cursor" in input ? {
+    data: [
+      { type: "assistant", content: [tool("agy", "Earlier part"), tool("agy", text)] },
+      { type: "assistant", content: [tool("agy", "Older result")] },
+    ],
+    cursor: {},
+  } : {
+    data: [{
+      type: "assistant",
+      content: [{ type: "text", text: "AGY summary, not the tool result" }, tool("other_agy", "Unrelated tool"), runningAgy],
+    }],
+    cursor: { next: "older" },
+  })
+  await h.command("agy-latest", "2")
+  expect(h.calls).toEqual([
+    ["list", { sessionID: "existing", type: "assistant", order: "desc" }],
+    ["list", { sessionID: "existing", type: "assistant", cursor: "older" }],
+  ])
+  expect(h.alerts).toEqual([{ title: "Antigravity result (2/2)", message: "Second page." }])
+  expect(h.notices).toEqual([])
 })
 
-test("shows a bounded, sanitized RPC error message without exposing other data", async () => {
-  const h = harness()
-  h.setRun(async () => { throw { type: "rpc.internal", message: `Could not start\u001b[0m ${"x".repeat(300)}`, data: "secret" } })
-  await h.command("agy", "Review")
-  expect(h.notices.at(-1)).toContain("Could not start")
-  expect(h.notices.at(-1)).not.toContain("\u001b")
-  expect(h.notices.at(-1)).not.toContain("secret")
-  expect(h.notices.at(-1)!.length).toBeLessThanOrEqual("AGY could not finish: ".length + 240)
-  h.setRun(async () => { throw { data: "secret" } })
-  await h.command("agy", "Review")
-  expect(h.notices.at(-1)).toBe("AGY could not finish: An unexpected error occurred.")
+test("/agy-latest is scoped to the current session and does not show an in-progress call as a result", async () => {
+  const h = harness({ type: "session", sessionID: "first" })
+  h.setList(async ({ sessionID }) => ({
+    data: [{ type: "assistant", content: sessionID === "first" ? [tool("agy", "First session output")] : [runningAgy] }],
+    cursor: { next: null },
+  }))
+  await h.command("agy-latest")
+  h.setRoute({ type: "session", sessionID: "second" })
+  await h.command("agy-latest")
+  h.setRoute({ type: "home" })
+  await h.command("agy-latest")
+  expect(h.calls).toEqual([
+    ["list", { sessionID: "first", type: "assistant", order: "desc" }],
+    ["list", { sessionID: "second", type: "assistant", order: "desc" }],
+  ])
+  expect(h.alerts.map((alert) => alert.message)).toEqual([
+    "First session output", "There is no completed AGY result for this session.",
+  ])
+  expect(h.notices[0].message).toContain("Open a session before using /agy-latest")
+})
+
+test("/agy-latest does not open another session's result if the route changes during lookup", async () => {
+  const h = harness({ type: "session", sessionID: "first" })
+  const { promise, resolve } = Promise.withResolvers<Transcript>()
+  h.setList(() => promise)
+  const pending = h.command("agy-latest")
+  h.setRoute({ type: "session", sessionID: "second" })
+  resolve({ data: [{ type: "assistant", content: [tool("agy", "First session output")] }], cursor: {} })
+  await pending
+  expect(h.alerts).toEqual([])
 })
